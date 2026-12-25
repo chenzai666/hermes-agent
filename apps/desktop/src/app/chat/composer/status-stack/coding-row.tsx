@@ -1,7 +1,7 @@
 import { useStore } from '@nanostores/react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { type ComponentProps, memo, useEffect } from 'react'
 
-import { WorktreeDialog } from '@/app/chat/sidebar/projects/worktree-dialog'
+import { PrTag } from '@/app/chat/pr-tag'
 import { StatusRow } from '@/components/chat/status-row'
 import {
   type ActionItemSpec,
@@ -16,10 +16,12 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { DiffCount } from '@/components/ui/diff-count'
 import type { HermesGitBranch } from '@/global'
 import { useI18n } from '@/i18n'
-import { displayPath } from '@/lib/display-path'
-import { registerRepoStatusCwd, repoStatusForCwd, repoWorktreesForCwd } from '@/store/coding-status'
+import { displayPath, pathLeaf } from '@/lib/display-path'
+import { openWorktreeDialog, registerRepoStatusCwd, repoStatusForCwd, repoWorktreesForCwd } from '@/store/coding-status'
 import { notifyError } from '@/store/notifications'
-import { $newWorktreeRequest } from '@/store/projects'
+import { $pullRequestsByBranch, branchPrKey, refreshPullRequests } from '@/store/pull-requests'
+
+import { SessionBranchesChip } from './session-branches'
 
 // Tiny uppercase section header, matching the composer "+" menu's labels.
 const MENU_SECTION = 'text-[0.625rem] font-semibold uppercase tracking-wider text-(--ui-text-tertiary)'
@@ -43,6 +45,55 @@ interface CodingStatusRowProps {
   onSwitchBranch?: (branch: string) => Promise<void>
   /** Repo root path for the worktree dialog. */
   repoPath?: null | string
+  /** The conversation whose other checkouts (its subagents' worktrees) the "N branches" chip lists. */
+  sessionId?: null | string
+}
+
+interface CodingRowIdentityProps {
+  branchLabel: string
+  onOpen?: () => void
+  pr?: ComponentProps<typeof PrTag>['pr']
+  repoPath?: string
+}
+
+/**
+ * The row's subject: folder, then the branch checked out there and its PR. The
+ * row describes ONE folder (its branch, PR and uncommitted +/-), not the
+ * conversation: an agent can work in many worktrees at once, one per subagent,
+ * and none of those show here. So the folder is named at rest and the branch
+ * reads as that folder's (glyph → folder → #number → branch).
+ */
+function CodingRowIdentity({ branchLabel, onOpen, pr, repoPath }: CodingRowIdentityProps) {
+  const { t } = useI18n()
+  const folder = repoPath ? pathLeaf(repoPath) : ''
+  const branchTitle = repoPath ? t.statusStack.coding.branchInFolder(branchLabel, displayPath(repoPath)) : branchLabel
+
+  return (
+    <>
+      {folder && (
+        <span
+          className="max-w-[45%] shrink-0 truncate text-xs font-medium text-foreground/80"
+          data-slot="coding-status-folder"
+          title={repoPath}
+        >
+          {folder}
+        </span>
+      )}
+
+      {/* The chip borrows the leading glyph instead of carrying a second icon
+          of its own (`showIcon={false}`). */}
+      {pr && <PrTag pr={pr} showIcon={false} />}
+
+      {/* Branch name — the other half of the review-pane target. `contents` so
+          the button lays out nothing of its own: the label stays the same flex
+          child it always was, and the hit area is the text. */}
+      <button aria-label={branchTitle} className="contents" onClick={onOpen} type="button">
+        <span className="min-w-0 truncate text-xs font-normal text-muted-foreground/92" title={branchTitle}>
+          {branchLabel}
+        </span>
+      </button>
+    </>
+  )
 }
 
 /**
@@ -59,7 +110,8 @@ export const CodingStatusRow = memo(function CodingStatusRow({
   onOpen,
   onOpenWorktree,
   onSwitchBranch,
-  repoPath
+  repoPath,
+  sessionId
 }: CodingStatusRowProps) {
   const { t } = useI18n()
   const s = t.statusStack.coding
@@ -79,10 +131,19 @@ export const CodingStatusRow = memo(function CodingStatusRow({
   // only refreshed when the MAIN cwd probe happened to cover them).
   useEffect(() => registerRepoStatusCwd(resolvedRepoPath), [resolvedRepoPath])
 
-  // Shared worktree dialog — replaces the old inline dialog. Opened by the
-  // dropdown menu's "branch off" items and the global ⌘⇧B hotkey.
-  const [worktreeOpen, setWorktreeOpen] = useState(false)
-  const [worktreeBase, setWorktreeBase] = useState<string | undefined>(undefined)
+  // The branch's PR, so the rail links to it instead of leaving you to go find
+  // it. One `gh` lookup for this one branch, TTL-cached in the store and shared
+  // with the sidebar's badges.
+  const prBranch = status?.detached ? null : status?.branch || null
+
+  useEffect(() => {
+    if (resolvedRepoPath && prBranch) {
+      void refreshPullRequests({ [resolvedRepoPath]: [prBranch] })
+    }
+  }, [resolvedRepoPath, prBranch])
+
+  const pr =
+    useStore($pullRequestsByBranch)[resolvedRepoPath && prBranch ? branchPrKey(resolvedRepoPath, prBranch) : '']
 
   const switchToBranch = async (branch: string) => {
     if (!onSwitchBranch) {
@@ -96,33 +157,13 @@ export const CodingStatusRow = memo(function CodingStatusRow({
     }
   }
 
-  // Global ⌘⇧B (workspace.newWorktree): open the shared worktree dialog. The
-  // coding row only renders inside a repo, so the hotkey naturally no-ops
-  // elsewhere. Guarded by a token ref so it fires on the keypress, not on
-  // mount or unrelated re-renders.
-  const worktreeReq = useStore($newWorktreeRequest)
-  const lastWorktreeReqRef = useRef(worktreeReq)
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    if (worktreeReq === lastWorktreeReqRef.current) {
-      return
-    }
-
-    lastWorktreeReqRef.current = worktreeReq
-
-    if (!resolvedRepoPath || !onOpenWorktree) {
-      return
-    }
-
-    setWorktreeBase(undefined)
-    setWorktreeOpen(true)
-  }, [onOpenWorktree, resolvedRepoPath, worktreeReq])
-
-  // Open the worktree dialog from the dropdown menu with a pre-selected base.
+  // useKeybinds now handles the ⌘⇧B hotkey globally, through
+  // openWorktreeDialog. One dialog is mounted in the sidebar, so N mounted
+  // rails can no longer each open their own copy. The menu items below only
+  // publish the intent. They pin the repo of THIS rail, so the kebab of a tile
+  // targets the worktree of that tile.
   const startBranch = (base: string | undefined) => {
-    setWorktreeBase(base)
-    setTimeout(() => setWorktreeOpen(true), 0)
+    void openWorktreeDialog({ base, repoPath: resolvedRepoPath })
   }
 
   if (!status) {
@@ -231,14 +272,8 @@ export const CodingStatusRow = memo(function CodingStatusRow({
           }
         >
           <div className="flex min-w-0 flex-1 items-center gap-1">
-            {/* Branch name — the other half of the review-pane target. `contents`
-                so the button lays out nothing of its own: the label stays the
-                same flex child it always was, and the hit area is the text. */}
-            <button className="contents" onClick={onOpen} type="button">
-              <span className="min-w-0 truncate text-xs font-normal text-muted-foreground/92" title={branchLabel}>
-                {branchLabel}
-              </span>
-            </button>
+            <CodingRowIdentity branchLabel={branchLabel} onOpen={onOpen} pr={pr} repoPath={resolvedRepoPath} />
+            <SessionBranchesChip folderBranch={current} folderPath={resolvedRepoPath} sessionId={sessionId} />
 
             {/* Worktree path + copy — plain muted text, not a chip. Always in the
                 flex so hover doesn't reflow the row; opacity alone reveals the
@@ -324,7 +359,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
                 />
               ) : untrackedOnly ? (
                 <span
-                  className={`shrink-0 text-[0.72rem] leading-4 text-amber-500/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
+                  className={`shrink-0 text-[0.72rem] leading-4 text-ds-warning/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
                 >
                   {s.changed(status.untracked)}
                 </span>
@@ -333,16 +368,6 @@ export const CodingStatusRow = memo(function CodingStatusRow({
           )}
         </StatusRow>
       </ActionsContextMenu>
-
-      {resolvedRepoPath && onOpenWorktree && (
-        <WorktreeDialog
-          initialBase={worktreeBase}
-          onOpenChange={setWorktreeOpen}
-          onStarted={onOpenWorktree}
-          open={worktreeOpen}
-          repoPath={resolvedRepoPath}
-        />
-      )}
     </>
   )
 })
